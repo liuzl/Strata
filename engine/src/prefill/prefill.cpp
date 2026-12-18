@@ -3446,6 +3446,35 @@ bool Prefill::idle(std::string& err) {
     return true;
 }
 
+#ifdef STRATA_CLEF2
+// Called synchronously from on_chunk, while the final residual is live.
+// Reuse the prompt HC scratch and write directly into the head's device buffer.
+bool Prefill::mix_clef(const float* rows, int64_t count, float* dst, std::string& err) {
+    Impl& m = *impl_;
+    const auto* norm = m.wt->find("output_hc_norm.weight");
+    const auto* down = m.wt->find("output_hc_down.weight");
+    const auto* up = m.wt->find("output_hc_up.weight");
+    if (!norm || !down || !up || norm->kind != core::WeightKind::F32 ||
+        down->kind != core::WeightKind::Bf16InF32 || up->kind != core::WeightKind::Bf16InF32 ||
+        down->ne0 != D || down->ne1 != LR || up->ne0 != LR || up->ne1 != D ||
+        m.f16_io || count < 1 || count > chunk()) {
+        err = "invalid Clef HC tensors or scratch";
+        return false;
+    }
+    const auto* w = static_cast<const float*>(norm->data);
+    gr_norm_rs(rows, w, EPS, m.grs, m.xn16, count, m.cs);
+    m.gemm.bf16(m.xn16, static_cast<const uint16_t*>(down->data), m.lo, count, LR, D);
+    gr_silu(m.lo, m.lo16, count, m.cs);
+    m.gemm.bf16(m.lo16, static_cast<const uint16_t*>(up->data), m.gated, count, D, LR);
+    gr_mix_r(rows, m.grs, w, m.gated, dst, nullptr, count, m.cs);
+    if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaGetLastError() != cudaSuccess) {
+        err = "Clef HC failed";
+        return false;
+    }
+    return true;
+}
+#endif
+
 bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                        std::string& err, const char** why) {
     Impl& m = *impl_;

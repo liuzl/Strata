@@ -1,3 +1,6 @@
+#ifdef STRATA_CLEF2
+#include "../clef/head.hpp"
+#endif
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "../comm/split_dflash2.hpp"
@@ -17418,6 +17421,13 @@ int main(int argc, char** argv) {
         // runs there, on the Prefill that ran the chunk, instead of the drafter's own per-8-row pass.  The drafts' K/V
         // come from Q8_1 x Q8_0 MMQ rather than mmvq: drafts may differ, the target's tokens never.
         static const bool split_mtp_batch = strata::program::draft_kv::split_env_on(std::getenv("STRATA_SPLIT_MTP_BATCH"));
+#ifdef STRATA_CLEF2
+        std::shared_ptr<clef::Head> clef_head;
+        const bool clef_profile = std::getenv("STRATA_CLEF_PROFILE") != nullptr;
+        double clef_mix_ms = 0;
+        float* clef_hidden = nullptr;
+        int64_t clef_rows = 0, clef_total = 0;
+#endif
         sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
             // KVA: a chunk the late layers did not compute has no real final rows: its draft cells are neither built
             // nor read (the floor rises before the cells are built, so they are skipped)
@@ -17426,6 +17436,20 @@ int main(int argc, char** argv) {
             // read runs through prompt_run's chunk loop, which only aborts when this returns false, and the decode
             // loop's own stop check is the first to see it otherwise - after the whole prompt has been read.
             if (g_prompt_stop_req.load()) { e = "cancelled"; return false; }
+#ifdef STRATA_CLEF2
+            if (clef_hidden) {
+                if (p0 != clef_rows || T < 1 || T > clef_total - p0) {
+                    e = "noncontiguous Clef prefill";
+                    return false;
+                }
+                const auto mix_start = clef_profile ? Clock::now() : Clock::time_point{};
+                if (!sp.mix_clef(R_rows, T, clef_hidden + p0 * g.n_embd, e)) return false;
+                if (clef_profile)
+                    clef_mix_ms += std::chrono::duration<double, std::milli>(Clock::now() - mix_start).count();
+                clef_rows += T;
+                return true;
+            }
+#endif
             std::vector<int32_t> nxt((size_t) T);
             for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
             // E-9: batched through the prompt path when it can (a layer split: only with STRATA_SPLIT_MTP_BATCH=1)
@@ -18890,7 +18914,11 @@ int main(int argc, char** argv) {
                 // order: the main loop cleared it only after popping the line (and a profile save, a VRAM query), so
                 // a STOP the server sent in between was lost and the request ran to max_new.  A BGEN is not cleared
                 // here: in --batch it can be queued while another slot's admission is being stopped
-                if (l.rfind("GEN ", 0) == 0 || l.rfind("GENI ", 0) == 0) {
+                if (l.rfind("GEN ", 0) == 0 || l.rfind("GENI ", 0) == 0
+#ifdef STRATA_CLEF2
+                    || l.rfind("CLEF ", 0) == 0
+#endif
+                ) {
                     st->stop_req.store(false);
                     g_prompt_stop_req.store(false);
                 }
@@ -23091,6 +23119,23 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 continue;
             }
+#ifdef STRATA_CLEF2
+            // Share text request validation, session zeroing and expert lending with GEN.
+            const bool scoring = line.rfind("CLEF ", 0) == 0;
+            std::string schema;
+            if (scoring) {
+                const auto split = line.find(' ', 5);
+                if (split == std::string::npos || !std::getenv("STRATA_CLEF_HF") ||
+                    multi_gpu || use_mtp || use_df2 || o.batch || o.prompt_cache ||
+                    std::getenv("STRATA_PREFILL_DUMP_R") || std::getenv("STRATA_PREFILL_DUMP_R_ALL")) {
+                    std::puts("ERR Clef needs single GPU text mode without drafting, caching or dumps");
+                    std::fflush(stdout);
+                    continue;
+                }
+                schema = line.substr(5, split - 5);
+                line = "GEN 0 prefill=1 ckpt=0" + line.substr(split);
+            }
+#endif
             const bool geni = bgen_rewritten ? bgen_img : (line.rfind("GENI ", 0) == 0);
             const bool is_gen = bgen_rewritten || geni || line.rfind("GEN ", 0) == 0;
             if (is_gen) {
@@ -26483,6 +26528,64 @@ int main(int argc, char** argv) {
             ver.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
             if (pipe) ver_b.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
             bool cancelled = false;
+#ifdef STRATA_CLEF2
+            if (scoring) {
+                try {
+                    if (read_from != 0) throw std::runtime_error("unexpected Clef prefix");
+                    const bool cold = !clef_head;
+                    const auto begin_head = Clock::now();
+                    if (!clef_head) clef_head = clef::load(std::getenv("STRATA_CLEF_HF"));
+                    clef_hidden = clef::begin(*clef_head, ids, schema);
+                    clef_rows = 0;
+                    clef_total = n;
+                    err.clear();
+                    clef_mix_ms = 0;
+                    const auto before = sp.stats();
+                    const auto io = clef_profile ? strata::platform::proc_io_sample() : strata::platform::ProcIo{};
+                    const auto file_bytes = clef_profile ? src.file_read_bytes() : 0;
+                    const auto begin_read = Clock::now();
+                    const bool ok = lend(n, err, 0) && read_part(0, n, err);
+                    clef_hidden = nullptr;
+                    if (!refill(err) || head_restore() != 0 || !ok)
+                        throw std::runtime_error("Clef prefill failed: " + err);
+                    if (clef_rows != n || stop_req.load()) throw std::runtime_error("incomplete Clef prefill");
+                    const auto end_read = Clock::now();
+                    const auto after_io = clef_profile ? strata::platform::proc_io_sample() : strata::platform::ProcIo{};
+                    const auto begin_infer = Clock::now();
+                    const auto logits = clef::finish(*clef_head);
+                    if (clef_profile) {
+                        const auto done = Clock::now();
+                        const auto& stats = sp.stats();
+                        auto ms = [](Clock::time_point a, Clock::time_point b) {
+                            return std::chrono::duration<double, std::milli>(b - a).count();
+                        };
+                        // Host staging overlaps GPU computation. Process storage reads include PLE.
+                        std::fprintf(stderr, "CLEF_PROFILE n=%lld cold=%d init_ms=%.3f prefill_ms=%.3f hc_ms=%.3f "
+                                     "head_ms=%.3f stage_ms=%.3f ple_ms=%.3f streamed=%lld resident=%lld "
+                                     "file_mb=%.3f storage_mb=%.3f head_mib=%.3f\n",
+                                     (long long)n, (int)cold, ms(begin_head, begin_read),
+                                     ms(begin_read, end_read) - clef_mix_ms, clef_mix_ms, ms(begin_infer, done),
+                                     stats.ms_experts_host - before.ms_experts_host, stats.ms_ple - before.ms_ple,
+                                     (long long)(stats.experts_streamed - before.experts_streamed),
+                                     (long long)(stats.experts_resident - before.experts_resident),
+                                     (src.file_read_bytes() - file_bytes) / 1e6,
+                                     io.valid && after_io.valid ? (after_io.read_bytes - io.read_bytes) / 1e6 : -1.,
+                                     clef::device_bytes(*clef_head) / 1048576.);
+                    }
+                    if (stop_req.load()) throw std::runtime_error("cancelled");
+                    std::printf("CLEF %lld", (long long) clef_rows);
+                    for (float x : logits) std::printf(" %.9g", x);
+                    std::puts("");
+                    std::fflush(stdout);
+                    continue;
+                } catch (const std::exception& ex) {
+                    std::fprintf(stderr, "Clef: %s\n", ex.what());
+                    std::puts("ERR Clef scoring failed");
+                    std::fflush(stdout);
+                    return 1;
+                }
+            }
+#endif
             tr("prompt start", n - 1);
             // The prompt is read in two parts when it has a turn boundary past `resume`: up to the last <|im_start|>
             // (the conversation so far), a checkpoint there, then the new turn's header.  The next request of the same
