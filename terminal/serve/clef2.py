@@ -1,12 +1,16 @@
 """Loopback, serial SystemOne text endpoint for the optional Clef-2 engine."""
 
+import sys
+if sys.platform == "win32":
+    # Use the same WMI guard as the other Terminal entry points.
+    sys.modules["_wmi"] = None
+
 import argparse
 import json
 import math
 import os
 from pathlib import Path
 import subprocess
-import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 MODELS = ("clef-2-strata", "clef-2")
