@@ -416,8 +416,12 @@ Stager::Stager(const Gguf& g, std::vector<Group> groups, int consumers, int ahea
         if (pf < 0) throw std::runtime_error("stager: cannot open " + g.shard_path(s) + ": " + std::strerror(errno));
         plain_fd_.push_back(pf);
         // a file system without O_DIRECT (tmpfs) is read through the page cache: the same bytes, only slower
+#ifdef O_DIRECT
         const int df = ::open(g.shard_path(s).c_str(), O_RDONLY | O_DIRECT);
         if (df < 0 && errno != EINVAL) throw std::runtime_error("stager: cannot open " + g.shard_path(s) + ": " + std::strerror(errno));
+#else
+        const int df = -1;  // macOS uses buffered pread and has no O_DIRECT.
+#endif
         no_direct |= df < 0;
         direct_fd_.push_back(df);
     }
@@ -500,12 +504,12 @@ void Stager::run() {
         try {
             if (!buf) {
 #ifdef _WIN32
-                void* p = _aligned_malloc(std::max(buf_bytes_, PAGE), PAGE);
+                void* p = _aligned_malloc(std::max<size_t>(buf_bytes_, PAGE), PAGE);
                 if (!p)
                     throw std::runtime_error("stager: " + std::to_string(buf_bytes_ >> 20) + " MiB for a group's buffer");
 #else
                 void* p = nullptr;
-                if (posix_memalign(&p, PAGE, std::max(buf_bytes_, PAGE)))
+                if (posix_memalign(&p, PAGE, std::max<size_t>(buf_bytes_, PAGE)))
                     throw std::runtime_error("stager: " + std::to_string(buf_bytes_ >> 20) + " MiB for a group's buffer");
 #endif
                 buf = (uint8_t*) p;
@@ -538,7 +542,7 @@ void Stager::read_group(G& gr) {
     std::vector<std::thread> th;
     for (int r = 0; r < READERS; ++r)
         th.emplace_back([&, r] {
-#ifndef _WIN32
+#if !defined(_WIN32) && defined(O_DIRECT)
             std::vector<unsigned char> inc(PIECE / PAGE);
 #endif
             try {
@@ -563,6 +567,7 @@ void Stager::read_group(G& gr) {
                     }
                     disk_bytes_ += valid;
 #else
+#ifdef O_DIRECT
                     if (mincore((void*) (g_.shard_base(s.shard) + fo), valid, inc.data()) != 0)
                         throw std::runtime_error(std::string("stager: mincore: ") + std::strerror(errno));
                     bool cached = gr.spec.cached;
@@ -570,6 +575,9 @@ void Stager::read_group(G& gr) {
                         cached = true;
                         for (uint64_t p = 0; p < (valid + PAGE - 1) / PAGE; ++p) cached &= inc[p] & 1;
                     }
+#else
+                    const bool cached = gr.spec.cached;
+#endif
                     const int fd = cached || direct_fd_[(size_t) s.shard] < 0 ? plain_fd_[(size_t) s.shard] : direct_fd_[(size_t) s.shard];
                     uint64_t got = 0;
                     while (got < valid) {
