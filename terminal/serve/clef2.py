@@ -211,7 +211,9 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.expert_cache <= 10240:
         parser.error("--expert-cache must be between 1 and 10240")
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+    terminal = Path(__file__).resolve().parents[1]
+    sys.path[:0] = [str(terminal), str(terminal / "tools")]
+    from strata_control.childenv import quiet_crash_env
     from strata_tokenizer import Tokenizer
 
     cmd = [
@@ -257,7 +259,7 @@ def main():
         server.timeout = 1
         server.tokenizer = Tokenizer.from_gguf(Path(args.trunk))
         with subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=quiet_crash_env(env)
         ) as engine:
             server.engine = engine
             try:
