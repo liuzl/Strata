@@ -12,13 +12,15 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#if defined(__APPLE__)
+#include <climits>
+#include <cstdint>
+#include <mach-o/dyld.h>
+#endif
 #if !defined(_WIN32)
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#if defined(__APPLE__)
-#include <mach-o/dyld.h>
-#endif
 #endif
 
 namespace strata::core::kpack_path {
@@ -54,15 +56,14 @@ inline std::string exe_dir() {
 #if defined(_WIN32)
     return "";
 #else
-#if defined(__APPLE__)
-    uint32_t size = 0;
-    _NSGetExecutablePath(nullptr, &size);
-    if (!size) return "";
-    std::vector<char> buf(size);
-    if (_NSGetExecutablePath(buf.data(), &size) != 0) return "";
-    const std::string p(buf.data());
-#else
     char buf[4096];
+#if defined(__APPLE__)
+    uint32_t size = sizeof(buf);
+    if (_NSGetExecutablePath(buf, &size) != 0) return "";
+    char resolved[PATH_MAX];
+    if (!realpath(buf, resolved)) return "";
+    std::string p(resolved);
+#else
     const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     if (n <= 0) return "";
     std::string p(buf, (size_t) n);
